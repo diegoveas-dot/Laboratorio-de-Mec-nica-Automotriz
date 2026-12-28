@@ -283,14 +283,8 @@ export function EngineElectricalLabView({
     realtimeRef.current = client;
     client.connect();
 
-    fetch('/api/lab/session')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: LabSessionSnapshot | null) => {
-        if (data && Array.isArray(data.students)) {
-          setSessionSnapshot(data);
-        }
-      })
-      .catch(() => {
+    setSessionSnapshot(getLocalSessionSnapshot());
+
         // local mode fallback already initialized
       });
 
