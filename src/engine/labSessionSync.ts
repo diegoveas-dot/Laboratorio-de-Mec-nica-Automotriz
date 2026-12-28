@@ -17,10 +17,26 @@ import {
 } from '../types/engineLab';
 import { getCourseLabel } from '../components/engineLab/DiplomaSection';
 
+// ==================== CONFIGURACIÓN SUPABASE ====================
+const SUPABASE_URL = 'https://' + 'lqimvztfsculufrjpkog' + '.supabase.co';
+const SUPABASE_ANON_KEY =
+  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImxxaW12enRmc2N1bHVmcmpwa29nIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTg0NTY1MDEsImV4cCI6MjExNDAzMjUwMX0.VX0d42CRugUAWWewAY5alHcbOfJbMVtFQ4bvbCzUM9o';
+
+const REST_ENDPOINT = SUPABASE_URL + '/rest/v1/app_storage';
+const CLOUD_LAB_STUDENTS_KEY = 'mecanica_lab:students';
+const CLOUD_LAB_META_KEY = 'mecanica_lab:meta';
+
+const SUPABASE_HEADERS = {
+  apikey: SUPABASE_ANON_KEY,
+  Authorization: 'Bearer ' + SUPABASE_ANON_KEY,
+  'Content-Type': 'application/json',
+};
+
 const LOCAL_STUDENTS_KEY = 'lcejc-lab-students-registry-v1';
 const LOCAL_LAST_STUDENT_PREFIX = 'lcejc-lab-last-student-v1';
 const LOCAL_SESSION_META_KEY = 'lcejc-lab-session-meta-v1';
 const BROADCAST_CHANNEL_NAME = 'lcejc-lab-realtime-v1';
+const ONLINE_TIMEOUT_MS = 45_000;
 
 export type LabAccountRole = 'tercero' | 'cuarto' | 'docente';
 
@@ -36,12 +52,12 @@ export function normalizeStudentName(name: string): string {
 export function makeStudentKey(account: SessionAccount, studentName: string): string {
   const role = toLabAccount(account);
   const norm = normalizeStudentName(studentName);
-  return `${role}::${norm}`;
+  return role + '::' + norm;
 }
 
 export function getLastActiveStudentName(account: SessionAccount): string {
   try {
-    return window.localStorage.getItem(`${LOCAL_LAST_STUDENT_PREFIX}-${toLabAccount(account)}`) || '';
+    return window.localStorage.getItem(LOCAL_LAST_STUDENT_PREFIX + '-' + toLabAccount(account)) || '';
   } catch {
     return '';
   }
@@ -49,7 +65,7 @@ export function getLastActiveStudentName(account: SessionAccount): string {
 
 export function setLastActiveStudentName(account: SessionAccount, studentName: string): void {
   try {
-    const key = `${LOCAL_LAST_STUDENT_PREFIX}-${toLabAccount(account)}`;
+    const key = LOCAL_LAST_STUDENT_PREFIX + '-' + toLabAccount(account);
     if (studentName.trim()) {
       window.localStorage.setItem(key, studentName.trim());
     } else {
@@ -79,6 +95,14 @@ function writeLocalRegistry(reg: Record<string, StudentSessionRecord>): void {
   }
 }
 
+function formatTodayDate(): string {
+  const now = new Date();
+  const dd = String(now.getDate()).padStart(2, '0');
+  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const yyyy = String(now.getFullYear());
+  return dd + '/' + mm + '/' + yyyy;
+}
+
 function readLocalSessionMeta(): LabSessionMeta {
   try {
     const raw = window.localStorage.getItem(LOCAL_SESSION_META_KEY);
@@ -90,12 +114,55 @@ function readLocalSessionMeta(): LabSessionMeta {
     // ignore
   }
   const now = new Date();
-  const d = `${String(now.getDate()).padStart(2, '0')}/${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`;
   return {
-    sessionName: `Sesión Taller ${d}`,
+    sessionName: 'Sesión Taller ' + formatTodayDate(),
     startedAt: now.toISOString(),
     updatedAt: now.toISOString(),
   };
+}
+
+function computeOnlineStatus(rec: StudentSessionRecord): StudentSessionRecord {
+  if (!rec.online) return rec;
+  const lastTs = Date.parse(rec.lastActiveAt || '');
+  if (Number.isNaN(lastTs)) return { ...rec, online: false };
+  const isFresh = Date.now() - lastTs <= ONLINE_TIMEOUT_MS;
+  return { ...rec, online: isFresh };
+}
+
+async function fetchCloudKey<T>(clave: string): Promise<T | null> {
+  try {
+    const res = await fetch(
+      REST_ENDPOINT + '?select=valor&clave=eq.' + encodeURIComponent(clave),
+      { method: 'GET', headers: SUPABASE_HEADERS }
+    );
+    if (!res.ok) return null;
+    const rows = (await res.json()) as Array<{ valor: T }>;
+    return rows[0]?.valor ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function upsertCloudKey(clave: string, valor: unknown): Promise<boolean> {
+  try {
+    const res = await fetch(REST_ENDPOINT + '?on_conflict=clave', {
+      method: 'POST',
+      headers: {
+        ...SUPABASE_HEADERS,
+        Prefer: 'resolution=merge-duplicates,return=representation',
+      },
+      body: JSON.stringify([
+        {
+          clave,
+          valor,
+          actualizado_en: new Date().toISOString(),
+        },
+      ]),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 export function buildStudentSessionRecord(
@@ -173,9 +240,11 @@ export function saveLocalStudentProgress(
 
 export function getLocalSessionSnapshot(): LabSessionSnapshot {
   const reg = readLocalRegistry();
-  const students = Object.values(reg).sort(
-    (a, b) => b.xp - a.xp || b.totalStars - a.totalStars || a.studentName.localeCompare(b.studentName)
-  );
+  const students = Object.values(reg)
+    .map(computeOnlineStatus)
+    .sort(
+      (a, b) => b.xp - a.xp || b.totalStars - a.totalStars || a.studentName.localeCompare(b.studentName)
+    );
   return {
     students,
     sessionMeta: readLocalSessionMeta(),
@@ -211,20 +280,20 @@ export async function fetchServerStudentRecord(
   studentName: string
 ): Promise<StudentSessionRecord | null> {
   const key = makeStudentKey(account, studentName);
-  try {
-    const res = await fetch(`/api/lab/student/${encodeURIComponent(key)}`);
-    if (!res.ok) return null;
-    const data = (await res.json()) as { found?: boolean; student?: StudentSessionRecord };
-    return data.found && data.student ? data.student : null;
-  } catch {
-    return null;
+  const cloudReg = await fetchCloudKey<Record<string, StudentSessionRecord>>(CLOUD_LAB_STUDENTS_KEY);
+  if (cloudReg && typeof cloudReg === 'object' && cloudReg[key]) {
+    const localReg = readLocalRegistry();
+    localReg[key] = cloudReg[key];
+    writeLocalRegistry(localReg);
+    return cloudReg[key];
   }
+  return null;
 }
-
 export class LabRealtimeClient {
-  private ws: WebSocket | null = null;
-  private reconnectTimer: number | null = null;
+  private pollTimer: number | null = null;
+  private heartbeatTimer: number | null = null;
   private closed = false;
+  private connected = false;
   private onSnapshot: (snap: LabSessionSnapshot, serverConnected: boolean) => void;
   private bc: BroadcastChannel | null = null;
   private pendingSync: StudentSessionRecord | null = null;
@@ -236,7 +305,7 @@ export class LabRealtimeClient {
         this.bc = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
         this.bc.onmessage = (ev) => {
           if (ev.data?.type === 'local:snapshot') {
-            this.onSnapshot(getLocalSessionSnapshot(), this.isWsOpen());
+            this.onSnapshot(getLocalSessionSnapshot(), this.connected);
           }
         };
       } catch {
@@ -246,84 +315,130 @@ export class LabRealtimeClient {
   }
 
   isWsOpen(): boolean {
-    return this.ws?.readyState === WebSocket.OPEN;
+    return this.connected;
   }
 
-  connect(): void {
-    if (this.closed || typeof window === 'undefined') return;
-    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
-      return;
-    }
+  private async pullFromCloud(): Promise<void> {
+    if (this.closed) return;
+    const [cloudReg, cloudMeta] = await Promise.all([
+      fetchCloudKey<Record<string, StudentSessionRecord>>(CLOUD_LAB_STUDENTS_KEY),
+      fetchCloudKey<LabSessionMeta>(CLOUD_LAB_META_KEY),
+    ]);
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/ws/lab`;
-
-    try {
-      const sock = new WebSocket(wsUrl);
-      this.ws = sock;
-
-      sock.onopen = () => {
-        if (this.pendingSync) {
-          sock.send(JSON.stringify({ type: 'student:sync', payload: this.pendingSync }));
-        } else {
-          sock.send(JSON.stringify({ type: 'session:request_snapshot' }));
-        }
+    if (cloudReg !== null || cloudMeta !== null) {
+      this.connected = true;
+      const studentsMap = cloudReg && typeof cloudReg === 'object' ? cloudReg : {};
+      const students = Object.values(studentsMap)
+        .map(computeOnlineStatus)
+        .sort(
+          (a, b) =>
+            b.xp - a.xp || b.totalStars - a.totalStars || a.studentName.localeCompare(b.studentName)
+        );
+      const snap: LabSessionSnapshot = {
+        students,
+        sessionMeta: cloudMeta || readLocalSessionMeta(),
       };
-
-      sock.onmessage = (event) => {
-        try {
-          const msg = JSON.parse(String(event.data || '{}'));
-          if (msg.type === 'session:snapshot' && Array.isArray(msg.students)) {
-            const snap: LabSessionSnapshot = {
-              students: msg.students,
-              sessionMeta: msg.sessionMeta || readLocalSessionMeta(),
-            };
-            replaceLocalRegistryFromSnapshot(snap);
-            this.onSnapshot(snap, true);
-          }
-        } catch {
-          // ignore
-        }
-      };
-
-      sock.onclose = () => {
-        if (this.ws === sock) this.ws = null;
-        this.onSnapshot(getLocalSessionSnapshot(), false);
-        if (!this.closed) {
-          if (this.reconnectTimer) window.clearTimeout(this.reconnectTimer);
-          this.reconnectTimer = window.setTimeout(() => this.connect(), 3000);
-        }
-      };
-
-      sock.onerror = () => {
-        // onclose handles retry cleanly
-      };
-    } catch {
+      replaceLocalRegistryFromSnapshot(snap);
+      this.onSnapshot(snap, true);
+    } else {
+      this.connected = false;
       this.onSnapshot(getLocalSessionSnapshot(), false);
     }
   }
 
+  connect(): void {
+    if (this.closed || typeof window === 'undefined') return;
+    if (this.pollTimer !== null) return;
+
+    void this.pullFromCloud();
+
+    this.pollTimer = window.setInterval(() => {
+      void this.pullFromCloud();
+    }, 3000);
+
+    this.heartbeatTimer = window.setInterval(() => {
+      if (this.pendingSync && this.pendingSync.online) {
+        const refreshed: StudentSessionRecord = {
+          ...this.pendingSync,
+          lastActiveAt: new Date().toISOString(),
+        };
+        this.syncStudent(refreshed);
+      }
+    }, 15_000);
+  }
+
   syncStudent(rec: StudentSessionRecord): void {
     this.pendingSync = rec;
+    const localReg = readLocalRegistry();
+    localReg[rec.studentKey] = rec;
+    writeLocalRegistry(localReg);
     this.bc?.postMessage({ type: 'local:snapshot' });
 
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: 'student:sync', payload: rec }));
-    } else {
-      fetch('/api/lab/sync', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(rec),
-      }).catch(() => {
-        // offline/local fallback already persisted in localStorage
-      });
-    }
+    void (async () => {
+      const cloudReg =
+        (await fetchCloudKey<Record<string, StudentSessionRecord>>(CLOUD_LAB_STUDENTS_KEY)) || {};
+      const existing = cloudReg[rec.studentKey];
+
+      const mergedRec: StudentSessionRecord =
+        existing && existing.xp > rec.xp
+          ? {
+              ...rec,
+              xp: existing.xp,
+              rankLevel: existing.rankLevel,
+              rankTitle: existing.rankTitle,
+              completedLevels:
+                existing.completedLevels.length >= rec.completedLevels.length
+                  ? existing.completedLevels
+                  : rec.completedLevels,
+              solvedOrders: { ...existing.solvedOrders, ...rec.solvedOrders },
+              unlockedTrophies: Array.from(
+                new Set([...existing.unlockedTrophies, ...rec.unlockedTrophies])
+              ),
+              totalStars: Math.max(existing.totalStars, rec.totalStars),
+              joinedAt: existing.joinedAt || rec.joinedAt,
+            }
+          : {
+              ...rec,
+              joinedAt: existing?.joinedAt || rec.joinedAt,
+            };
+
+      cloudReg[rec.studentKey] = mergedRec;
+      const ok = await upsertCloudKey(CLOUD_LAB_STUDENTS_KEY, cloudReg);
+      if (ok) {
+        this.connected = true;
+        await this.pullFromCloud();
+      }
+    })();
   }
 
   leaveStudent(studentKey: string): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: 'student:leave', studentKey }));
+    if (this.pendingSync?.studentKey === studentKey) {
+      this.pendingSync = null;
     }
+    const localReg = readLocalRegistry();
+    if (localReg[studentKey]) {
+      localReg[studentKey] = {
+        ...localReg[studentKey],
+        online: false,
+        lastActiveAt: new Date().toISOString(),
+      };
+      writeLocalRegistry(localReg);
+    }
+
+    void (async () => {
+      const cloudReg = await fetchCloudKey<Record<string, StudentSessionRecord>>(
+        CLOUD_LAB_STUDENTS_KEY
+      );
+      if (cloudReg && cloudReg[studentKey]) {
+        cloudReg[studentKey] = {
+          ...cloudReg[studentKey],
+          online: false,
+          lastActiveAt: new Date().toISOString(),
+        };
+        await upsertCloudKey(CLOUD_LAB_STUDENTS_KEY, cloudReg);
+        await this.pullFromCloud();
+      }
+    })();
   }
 
   async restoreTeacherSession(
@@ -331,85 +446,83 @@ export class LabRealtimeClient {
     sessionMeta: LabSessionMeta,
     mode: 'replace' | 'merge'
   ): Promise<LabSessionSnapshot> {
-    try {
-      const res = await fetch('/api/lab/session/restore', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ students, sessionMeta, mode }),
-      });
-      if (res.ok) {
-        const snap = (await res.json()) as LabSessionSnapshot;
-        replaceLocalRegistryFromSnapshot(snap);
-        this.onSnapshot(snap, this.isWsOpen());
-        return snap;
+    const cloudReg =
+      mode === 'merge'
+        ? (await fetchCloudKey<Record<string, StudentSessionRecord>>(CLOUD_LAB_STUDENTS_KEY)) ||
+          readLocalRegistry()
+        : {};
+
+    const nextMap: Record<string, StudentSessionRecord> = mode === 'merge' ? { ...cloudReg } : {};
+    for (const s of students) {
+      const existing = nextMap[s.studentKey];
+      if (existing && mode === 'merge') {
+        nextMap[s.studentKey] = existing.xp >= s.xp ? existing : { ...s, online: false };
+      } else {
+        nextMap[s.studentKey] = { ...s, online: false };
       }
-    } catch {
-      // fallback to local
     }
 
-    const current = mode === 'merge' ? getLocalSessionSnapshot().students : [];
-    const map = new Map<string, StudentSessionRecord>();
-    for (const s of current) map.set(s.studentKey, s);
-    for (const s of students) {
-      const existing = map.get(s.studentKey);
-      if (existing && mode === 'merge') {
-        map.set(s.studentKey, existing.xp >= s.xp ? existing : s);
-      } else {
-        map.set(s.studentKey, { ...s, online: false });
-      }
-    }
-    const snap: LabSessionSnapshot = {
-      students: Array.from(map.values()),
-      sessionMeta: { ...sessionMeta, updatedAt: new Date().toISOString() },
+    const nextMeta: LabSessionMeta = {
+      ...sessionMeta,
+      updatedAt: new Date().toISOString(),
     };
+
+    const [okStudents, okMeta] = await Promise.all([
+      upsertCloudKey(CLOUD_LAB_STUDENTS_KEY, nextMap),
+      upsertCloudKey(CLOUD_LAB_META_KEY, nextMeta),
+    ]);
+
+    const snap: LabSessionSnapshot = {
+      students: Object.values(nextMap)
+        .map(computeOnlineStatus)
+        .sort(
+          (a, b) =>
+            b.xp - a.xp || b.totalStars - a.totalStars || a.studentName.localeCompare(b.studentName)
+        ),
+      sessionMeta: nextMeta,
+    };
+
     replaceLocalRegistryFromSnapshot(snap);
     this.bc?.postMessage({ type: 'local:snapshot' });
-    this.onSnapshot(snap, false);
+    this.connected = okStudents && okMeta;
+    this.onSnapshot(snap, this.connected);
     return snap;
   }
 
   async resetTeacherSession(sessionName?: string): Promise<LabSessionSnapshot> {
-    try {
-      const res = await fetch('/api/lab/session/reset', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionName }),
-      });
-      if (res.ok) {
-        const snap = (await res.json()) as LabSessionSnapshot;
-        replaceLocalRegistryFromSnapshot(snap);
-        this.onSnapshot(snap, this.isWsOpen());
-        return snap;
-      }
-    } catch {
-      // fallback to local
-    }
-
     const now = new Date();
-    const d = `${String(now.getDate()).padStart(2, '0')}/${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`;
+    const nextMeta: LabSessionMeta = {
+      sessionName: sessionName || 'Sesión Taller ' + formatTodayDate(),
+      startedAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+    };
+
+    const [okStudents, okMeta] = await Promise.all([
+      upsertCloudKey(CLOUD_LAB_STUDENTS_KEY, {}),
+      upsertCloudKey(CLOUD_LAB_META_KEY, nextMeta),
+    ]);
+
     const snap: LabSessionSnapshot = {
       students: [],
-      sessionMeta: {
-        sessionName: sessionName || `Sesión Taller ${d}`,
-        startedAt: now.toISOString(),
-        updatedAt: now.toISOString(),
-      },
+      sessionMeta: nextMeta,
     };
+
     replaceLocalRegistryFromSnapshot(snap);
     this.bc?.postMessage({ type: 'local:snapshot' });
-    this.onSnapshot(snap, false);
+    this.connected = okStudents && okMeta;
+    this.onSnapshot(snap, this.connected);
     return snap;
   }
 
   destroy(): void {
     this.closed = true;
-    if (this.reconnectTimer) window.clearTimeout(this.reconnectTimer);
-    this.ws?.close();
-    this.ws = null;
+    if (this.pollTimer !== null) window.clearInterval(this.pollTimer);
+    if (this.heartbeatTimer !== null) window.clearInterval(this.heartbeatTimer);
+    this.pollTimer = null;
+    this.heartbeatTimer = null;
     this.bc?.close();
   }
 }
-
 // ==================== SAVE / LOAD FILES ====================
 
 function triggerJsonDownload(filename: string, data: unknown): void {
@@ -440,7 +553,7 @@ export function downloadStudentSaveFile(
     .replace(/[^a-z0-9]+/gi, '-')
     .replace(/^-|-$/g, '');
   const dateTag = new Date().toISOString().slice(0, 10);
-  const filename = `partida-taller-${safeName || 'estudiante'}-${dateTag}.json`;
+  const filename = 'partida-taller-' + (safeName || 'estudiante') + '-' + dateTag + '.json';
   triggerJsonDownload(filename, payload);
   return filename;
 }
@@ -495,7 +608,7 @@ export function downloadTeacherSessionFile(snapshot: LabSessionSnapshot): string
     students: snapshot.students,
   };
   const dateTag = new Date().toISOString().slice(0, 10);
-  const filename = `sesion-docente-taller-${dateTag}.json`;
+  const filename = 'sesion-docente-taller-' + dateTag + '.json';
   triggerJsonDownload(filename, payload);
   return filename;
 }
@@ -531,7 +644,7 @@ export function exportStudentsToExcel(snapshot: LabSessionSnapshot): string {
     const levelLabels = s.completedLevels
       .map((id) => ASSEMBLY_LEVELS.find((l) => l.id === id)?.number)
       .filter(Boolean)
-      .map((n) => `N${n}`)
+      .map((n) => 'N' + String(n))
       .join(', ');
 
     const pctTotal = Math.round(
@@ -546,14 +659,14 @@ export function exportStudentsToExcel(snapshot: LabSessionSnapshot): string {
       Curso: s.courseLabel,
       Estado: s.online ? 'En línea' : 'Desconectado',
       'Actividad actual': s.currentActivity,
-      Rango: `Nvl ${s.rankLevel} · ${s.rankTitle}`,
+      Rango: 'Nvl ' + s.rankLevel + ' · ' + s.rankTitle,
       'Puntaje XP': s.xp,
       'Avance General (%)': pctTotal,
-      'Montajes Completados': `${s.completedLevels.length} / ${ASSEMBLY_LEVELS.length}`,
+      'Montajes Completados': s.completedLevels.length + ' / ' + ASSEMBLY_LEVELS.length,
       'Detalle Montajes': levelLabels || 'Ninguno',
-      'Averías Resueltas (OT)': `${solvedList.length} / ${DETECTIVE_ORDERS.length}`,
+      'Averías Resueltas (OT)': solvedList.length + ' / ' + DETECTIVE_ORDERS.length,
       'Estrellas Totales': s.totalStars,
-      Trofeos: `${s.unlockedTrophies.length} / 8`,
+      Trofeos: s.unlockedTrophies.length + ' / 8',
       'Hora Ingreso': new Date(s.joinedAt).toLocaleString('es-CL'),
       'Última Actividad': new Date(s.lastActiveAt).toLocaleString('es-CL'),
     };
@@ -643,7 +756,7 @@ export function exportStudentsToExcel(snapshot: LabSessionSnapshot): string {
   XLSX.utils.book_append_sheet(wb, wsDetails, 'Detalle Averías OT');
 
   const dateTag = new Date().toISOString().slice(0, 10);
-  const filename = `registro-estudiantes-taller-${dateTag}.xlsx`;
+  const filename = 'registro-estudiantes-taller-' + dateTag + '.xlsx';
   XLSX.writeFile(wb, filename);
   return filename;
 }
