@@ -1,0 +1,8 @@
+{
+  "name": "Laboratorio de Mecánica Automotriz",
+  "description": "Simulador interactivo de electricidad automotriz, diagnóstico de fallas, montaje didáctico, planos CAD vectoriales y explorador mecánico 3D con métricas reales.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
